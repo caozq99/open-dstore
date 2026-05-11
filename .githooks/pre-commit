@@ -1,0 +1,152 @@
+#!/bin/bash
+#
+# pre-commit hook: require all AI check results to pass
+
+set -euo pipefail
+
+repo_root="$(git rev-parse --show-toplevel)"
+check_file="$repo_root/tmp_build/ai_precheck_result.json"
+diff_stderr_file="$(mktemp -t ai-check-diff-stderr.XXXXXX)"
+trap 'rm -f "$diff_stderr_file"' EXIT
+ut_exclude_paths=(
+    ':(exclude)tests/unittest/**'
+    ':(exclude,glob)**/ut_*'
+    ':(exclude,glob)**/*_ut.*'
+)
+if ! current_diff="$(git diff --cached -- . "${ut_exclude_paths[@]}" 2>"$diff_stderr_file")"; then
+    echo ""
+    echo "ERROR: Failed to calculate staged diff for AI check."
+    cat "$diff_stderr_file"
+    echo ""
+    exit 1
+fi
+
+if [ -s "$diff_stderr_file" ]; then
+    echo ""
+    echo "WARNING: git diff wrote diagnostics while calculating AI check diff:"
+    cat "$diff_stderr_file"
+    echo ""
+fi
+
+if [ -z "$current_diff" ]; then
+    exit 0
+fi
+
+if [ ! -f "$check_file" ]; then
+    echo ""
+    echo "ERROR: Missing AI check result file: tmp_build/ai_precheck_result.json"
+    echo "Run the AI check workflow before committing."
+    echo ""
+    exit 1
+fi
+
+current_diff_hash="$(printf "%s\n" "$current_diff" | shasum -a 256 | cut -d' ' -f1)"
+
+python3 - "$check_file" "$current_diff_hash" <<'PY'
+import json
+import sys
+
+path = sys.argv[1]
+current_diff_hash = sys.argv[2]
+
+try:
+    with open(path, "r", encoding="utf-8") as fp:
+        data = json.load(fp)
+except Exception as exc:
+    print("")
+    print(f"ERROR: Failed to parse tmp_build/ai_precheck_result.json: {exc}")
+    print("")
+    sys.exit(1)
+
+required_check_keys = {
+    "buffer_overflow",
+    "incorrect_input_validation",
+    "injection",
+    "integer_overflow_wraparound",
+    "numeric_errors",
+    "api_misuse",
+    "information_leak",
+    "pointer_issues",
+    "resource_management",
+    "time_and_state",
+    "initialization_cleanup",
+    "undefined_behavior",
+    "expression_issues",
+    "path_traversal_equivalence",
+    "security_features",
+}
+
+checks = data.get("checks")
+if not isinstance(checks, dict):
+    print("")
+    print("ERROR: tmp_build/ai_precheck_result.json must contain a 'checks' object.")
+    print("")
+    sys.exit(1)
+
+failures = []
+
+if data.get("diff_hash") != current_diff_hash:
+    failures.append(("diff_hash", "stale or mismatched"))
+
+definitions = data.get("check_definitions")
+definition_keys = set()
+if not isinstance(definitions, list) or not definitions:
+    failures.append(("check_definitions", "missing or invalid"))
+else:
+    duplicate_definition_keys = set()
+    for definition in definitions:
+        if not isinstance(definition, dict):
+            failures.append(("check_definitions", "invalid entry"))
+            continue
+        key = definition.get("key")
+        if not isinstance(key, str) or not key:
+            failures.append(("check_definitions", "invalid key"))
+            continue
+        if key in definition_keys:
+            duplicate_definition_keys.add(key)
+        definition_keys.add(key)
+    for key in sorted(duplicate_definition_keys):
+        failures.append((key, "duplicate definition"))
+
+missing_definitions = required_check_keys - definition_keys
+extra_definitions = definition_keys - required_check_keys
+missing_checks = required_check_keys - set(checks)
+extra_checks = set(checks) - required_check_keys
+
+for key in sorted(missing_definitions):
+    failures.append((key, "missing definition"))
+for key in sorted(extra_definitions):
+    failures.append((key, "unexpected definition"))
+for key in sorted(missing_checks):
+    failures.append((key, "missing check result"))
+for key in sorted(extra_checks):
+    failures.append((key, "unexpected check result"))
+
+for key, check in checks.items():
+    if not isinstance(check, dict):
+        failures.append((key, "missing"))
+        continue
+    status = check.get("status")
+    findings = check.get("findings")
+    if status == "pass":
+        if findings:
+            failures.append((key, "pass with findings"))
+        continue
+    if (
+        isinstance(findings, list)
+        and findings
+        and all(isinstance(finding, dict) and finding.get("severity") == "low" for finding in findings)
+    ):
+        continue
+    failures.append((key, status if status is not None else "missing"))
+
+if failures:
+    print("")
+    print("ERROR: AI check failed. All blocking tmp_build/ai_precheck_result.json findings must pass.")
+    for key, status in failures:
+        print(f"  - {key}: {status}")
+    print("")
+    sys.exit(1)
+
+sys.exit(0)
+PY
